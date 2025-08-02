@@ -1,0 +1,805 @@
+#pragma once
+#include <ui/IPanel.h>
+#include <ecs/Components.h>
+
+namespace MANIC
+{
+    enum class ToolMode { Select, DrawPolygon, DrawRectangle, DrawLine, DrawCircle, DrawEllipse, Erase };
+
+
+    struct Shape
+    {
+        std::vector<ImVec2> vertices;
+        ShapeType type;
+        int layerIndex;          // Which layer this shape belongs to
+        bool selected = false;
+        bool hovered = false;
+        int hoveredVertex = -1;
+    };
+
+    struct Layer
+    {
+        std::string name;
+        ImVec4 color;
+        bool visible = true;
+        FillPattern pattern = FillPattern::Solid;
+        int thickness = 1.0f;
+    };
+
+    // ======= State =======
+    static ImVec2 panOffset = ImVec2(0, 0);
+    static float zoom = 1.0f;
+    static std::vector<Shape> shapes;
+    static ToolMode currentTool = ToolMode::DrawPolygon;
+    static bool drawingInProgress = false;
+    static ImVec2 startPoint;
+    
+    // Layers
+    static std::vector<Layer> layers = {
+        {"Metal 1", ImVec4(0.78f, 0.39f, 0.39f, 1.0f), true, FillPattern::Diagonal45},
+        {"Metal 2", ImVec4(0.39f, 0.78f, 0.39f, 1.0f), true, FillPattern::CrossHatch},
+        {"Poly",    ImVec4(0.39f, 0.39f, 0.78f, 1.0f), true, FillPattern::Dots}
+    };
+    static int currentLayer = 0;
+
+    // History stacks
+    static std::vector<std::vector<Shape>> undoStack;
+    static std::vector<std::vector<Shape>> redoStack;
+
+    // --- Utility functions ---
+    inline ImVec2 SnapToGrid(ImVec2 p, float gridSize)
+    {
+        return ImVec2(roundf(p.x / gridSize) * gridSize, roundf(p.y / gridSize) * gridSize);
+    }
+
+    inline float DistancePointToSegment(ImVec2 p, ImVec2 a, ImVec2 b)
+    {
+        ImVec2 ab = ImVec2(b.x - a.x, b.y - a.y);
+        ImVec2 ap = ImVec2(p.x - a.x, p.y - a.y);
+
+        float abLenSq = ab.x * ab.x + ab.y * ab.y;
+        if (abLenSq == 0.0f) return sqrtf(ap.x * ap.x + ap.y * ap.y);
+
+        float t = (ap.x * ab.x + ap.y * ab.y) / abLenSq;
+        t = fmaxf(0.0f, fminf(1.0f, t));
+
+        ImVec2 closest = ImVec2(a.x + ab.x * t, a.y + ab.y * t);
+        ImVec2 diff = ImVec2(p.x - closest.x, p.y - closest.y);
+
+        return sqrtf(diff.x * diff.x + diff.y * diff.y);
+    }
+
+    inline bool IsPointNearPolygon(const ImVec2& point, const Shape& shape, float threshold)
+    {
+        if (shape.vertices.empty()) return false;
+        const auto& poly = shape.vertices;
+        for (size_t i = 0; i < poly.size(); i++)
+        {
+            ImVec2 a = poly[i];
+            ImVec2 b = poly[(i + 1) % poly.size()];
+            if (DistancePointToSegment(point, a, b) <= threshold)
+                return true;
+        }
+        return false;
+    }
+
+    Shape MakeCircle(ImVec2 center, float _radius, int layerIndex)
+    {
+        const int segments = 32;
+        Shape circle;
+        circle.type = ShapeType::Circle;
+        circle.layerIndex = layerIndex;
+        for (int i = 0; i < segments; i++)
+        {
+            float angle = 2.0f * M_PI * i / segments;
+            circle.vertices.push_back(ImVec2(center.x + cosf(angle) * _radius,
+                                            center.y + sinf(angle) * _radius));
+        }
+        return circle;
+    }
+    
+    Shape MakeEllipse(ImVec2 center, float _rx, float _ry, int layerIndex)
+    {
+        const int segments = 32;
+        Shape circle;
+        circle.type = ShapeType::Circle;
+        circle.layerIndex = layerIndex;
+        for (int i = 0; i < segments; i++)
+        {
+            float angle = 2.0f * M_PI * i / segments;
+            circle.vertices.push_back(ImVec2(center.x + cosf(angle) * _rx,
+                                            center.y + sinf(angle) * _ry));
+        }
+        return circle;
+    }
+    
+    // ImVec2 GetPolygonMin(const std::vector<ImVec2>& verts) {
+    //     ImVec2 min(FLT_MAX, FLT_MAX);
+    //     for (auto& v : verts) {
+    //         min.x = std::min(min.x, v.x);
+    //         min.y = std::min(min.y, v.y);
+    //     }
+    //     return min;
+    // }
+
+    // ImVec2 GetPolygonMax(const std::vector<ImVec2>& verts) {
+    //     ImVec2 max(-FLT_MAX, -FLT_MAX);
+    //     for (auto& v : verts) {
+    //         max.x = std::max(max.x, v.x);
+    //         max.y = std::max(max.y, v.y);
+    //     }
+    //     return max;
+    // }
+
+    bool LineIntersect(ImVec2 p1, ImVec2 p2, ImVec2 q1, ImVec2 q2, ImVec2& out)
+    {
+        float s1_x = p2.x - p1.x;
+        float s1_y = p2.y - p1.y;
+        float s2_x = q2.x - q1.x;
+        float s2_y = q2.y - q1.y;
+
+        float denom = (-s2_x * s1_y + s1_x * s2_y);
+        if (fabs(denom) < 1e-6f) return false; // parallel or collinear
+
+        float s = (-s1_y * (p1.x - q1.x) + s1_x * (p1.y - q1.y)) / denom;
+        float t = ( s2_x * (p1.y - q1.y) - s2_y * (p1.x - q1.x)) / denom;
+
+        if (s >= 0 && s <= 1 && t >= 0 && t <= 1)
+        {
+            out.x = p1.x + (t * s1_x);
+            out.y = p1.y + (t * s1_y);
+            return true;
+        }
+
+        return false;
+    }
+
+    std::vector<ImVec2> ClipLineToPolygon(ImVec2 p0, ImVec2 p1, const std::vector<ImVec2>& poly)
+    {
+        std::vector<ImVec2> intersections;
+
+        // Find intersections with polygon edges
+        for (size_t i = 0; i < poly.size(); i++)
+        {
+            ImVec2 q0 = poly[i];
+            ImVec2 q1 = poly[(i + 1) % poly.size()];
+
+            ImVec2 inter;
+            if (LineIntersect(p0, p1, q0, q1, inter))
+                intersections.push_back(inter);
+        }
+
+        // Include endpoints
+        intersections.push_back(p0);
+        intersections.push_back(p1);
+
+        // Sort intersections along the line (distance from p0)
+        std::sort(intersections.begin(), intersections.end(),
+                [p0](const ImVec2& a, const ImVec2& b) {
+                    float da = (a.x - p0.x) * (a.x - p0.x) + (a.y - p0.y) * (a.y - p0.y);
+                    float db = (b.x - p0.x) * (b.x - p0.x) + (b.y - p0.y) * (b.y - p0.y);
+                    return da < db;
+                });
+
+        return intersections;
+    }
+
+    bool PointInPolygon(const ImVec2& p, const std::vector<ImVec2>& poly)
+    {
+        bool inside = false;
+        for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+        {
+            const ImVec2& pi = poly[i];
+            const ImVec2& pj = poly[j];
+            bool intersect = ((pi.y > p.y) != (pj.y > p.y)) &&
+                            (p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x);
+            if (intersect) inside = !inside;
+        }
+        return inside;
+    }
+
+    void DrawClippedHatchLine(ImDrawList* dl,
+                            ImVec2 lineStart, ImVec2 lineEnd,
+                            const std::vector<ImVec2>& poly,
+                            ImU32 color,
+                            std::function<ImVec2(ImVec2)> toScreen)
+    {
+        auto pts = ClipLineToPolygon(lineStart, lineEnd, poly);
+
+        // Ensure unique points (can happen if line endpoint lies on polygon edge)
+        pts.erase(std::unique(pts.begin(), pts.end(), [](const ImVec2& a, const ImVec2& b){
+            return fabs(a.x - b.x) < 1e-6f && fabs(a.y - b.y) < 1e-6f;
+        }), pts.end());
+
+        // If no intersections, either entire line is inside or outside
+        if (pts.size() <= 2)
+        {
+            if (PointInPolygon(lineStart, poly) && PointInPolygon(lineEnd, poly))
+                dl->AddLine(toScreen(lineStart), toScreen(lineEnd), color, 1.0f);
+            return;
+        }
+
+        // Determine initial "inside" state
+        bool inside = PointInPolygon(pts[0], poly);
+
+        for (size_t i = 0; i + 1 < pts.size(); i++)
+        {
+            inside = !inside; // toggle at each intersection
+            if (inside)
+                dl->AddLine(toScreen(pts[i]), toScreen(pts[i + 1]), color, 1.0f);
+        }
+    }
+
+    void DrawDotsClipped(ImDrawList* dl,
+                     const std::vector<ImVec2>& verts,
+                     ImVec2 min, ImVec2 max,
+                     ImU32 color, float spacing,
+                     std::function<ImVec2(ImVec2)> toScreen)
+    {
+        for (float y = min.y; y < max.y; y += spacing)
+        {
+            for (float x = min.x; x < max.x; x += spacing)
+            {
+                ImVec2 p(x, y);
+                if (PointInPolygon(p, verts))
+                    dl->AddCircleFilled(toScreen(p), 1.5f, color);
+            }
+        }
+    }
+    void DrawPatternForPolygon(ImDrawList* dl,
+                            const std::vector<ImVec2>& poly,
+                            FillPattern pattern,
+                            ImU32 color,
+                            float spacing,
+                            std::function<ImVec2(ImVec2)> toScreen)
+    {
+        // Bounding box
+        ImVec2 min(FLT_MAX, FLT_MAX), max(-FLT_MAX, -FLT_MAX);
+        for (auto& p : poly)
+        {
+            if (p.x < min.x) min.x = p.x;
+            if (p.y < min.y) min.y = p.y;
+            if (p.x > max.x) max.x = p.x;
+            if (p.y > max.y) max.y = p.y;
+        }
+
+        switch (pattern)
+        {
+            case FillPattern::Diagonal45:
+            {
+                for (float x = min.x - (max.y - min.y); x < max.x; x += spacing)
+                {
+                    ImVec2 p1(x, min.y);
+                    ImVec2 p2(x + (max.y - min.y), max.y);
+                    DrawClippedHatchLine(dl, p1, p2, poly, color, toScreen);
+                }
+                break;
+            }
+
+            case FillPattern::Diagonal135:
+            {
+                for (float x = min.x; x < max.x + (max.y - min.y); x += spacing)
+                {
+                    ImVec2 p1(x, min.y);
+                    ImVec2 p2(x - (max.y - min.y), max.y);
+                    DrawClippedHatchLine(dl, p1, p2, poly, color, toScreen);
+                }
+                break;
+            }
+
+            case FillPattern::CrossHatch:
+            {
+                // 45°
+                for (float x = min.x - (max.y - min.y); x < max.x; x += spacing)
+                {
+                    ImVec2 p1(x, min.y);
+                    ImVec2 p2(x + (max.y - min.y), max.y);
+                    DrawClippedHatchLine(dl, p1, p2, poly, color, toScreen);
+                }
+                // 135°
+                for (float x = min.x; x < max.x + (max.y - min.y); x += spacing)
+                {
+                    ImVec2 p1(x, min.y);
+                    ImVec2 p2(x - (max.y - min.y), max.y);
+                    DrawClippedHatchLine(dl, p1, p2, poly, color, toScreen);
+                }
+                break;
+            }
+
+            case FillPattern::Dots:
+            {
+                DrawDotsClipped(dl, poly, min, max, color, spacing, toScreen);
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+
+    // History management
+    // Call once at init
+    void InitHistory()
+    {
+        undoStack.clear();
+        redoStack.clear();
+        undoStack.push_back(shapes); // save initial empty state
+    }
+
+    void PushHistory()
+    {
+        undoStack.push_back(shapes);
+        redoStack.clear();
+    }
+
+    void Undo()
+    {
+        if (!undoStack.empty())
+        {
+            redoStack.push_back(shapes);
+            shapes = undoStack.back();
+            undoStack.pop_back();
+        } else {
+            shapes.clear();
+        }
+    }
+
+    void Redo()
+    {
+        if (!redoStack.empty())
+        {
+            undoStack.push_back(shapes);
+            shapes = redoStack.back();
+            redoStack.pop_back();
+        }
+    }
+
+    // --- Drawing Tools Panel ---
+    class DrawingToolsPanel : public IPanel
+    {
+    public:
+        DrawingToolsPanel() {
+            m_Name = "Drawing Tools";
+            InitHistory();
+        }
+
+        void Render(Scene& scene) override
+        {
+            if (!m_IsOpen) return;
+
+            // ===== Tool Controls =====
+            ImGui::Begin("Tools");
+                if (ImGui::Button("Select")) currentTool = ToolMode::Select;
+                ImGui::SameLine();
+                if (ImGui::Button("Erase")) currentTool = ToolMode::Erase;              
+                ImGui::SameLine();
+                if (ImGui::Button("Draw Rectangle")) currentTool = ToolMode::DrawRectangle;
+                ImGui::SameLine();
+                if (ImGui::Button("Draw Polygon")) currentTool = ToolMode::DrawPolygon;
+                ImGui::SameLine();
+                if (ImGui::Button("Draw Line")) currentTool = ToolMode::DrawLine;
+                ImGui::SameLine();
+                if (ImGui::Button("Draw Circle")) currentTool = ToolMode::DrawCircle;
+                ImGui::SameLine();
+                if (ImGui::Button("Draw Ellipse")) currentTool = ToolMode::DrawEllipse;
+            ImGui::End();
+
+            ImGui::Begin(m_Name.c_str(), &m_IsOpen);
+            if(ImGui::CollapsingHeader("Tools", ImGuiTreeNodeFlags_DefaultOpen)){
+                if (ImGui::Button("Select")) currentTool = ToolMode::Select;
+                if (ImGui::Button("Erase")) currentTool = ToolMode::Erase;
+                if (ImGui::Button("Draw Rectangle")) currentTool = ToolMode::DrawRectangle;
+                if (ImGui::Button("Draw Polygon")) currentTool = ToolMode::DrawPolygon;
+                if (ImGui::Button("Draw Line")) currentTool = ToolMode::DrawLine;
+                if (ImGui::Button("Draw Circle")) currentTool = ToolMode::DrawCircle;
+                if (ImGui::Button("Draw Ellipse")) currentTool = ToolMode::DrawEllipse;
+            }
+
+
+            ImGui::Separator();
+
+            if(ImGui::CollapsingHeader("Layer", ImGuiTreeNodeFlags_DefaultOpen)){
+                // Layer dropdown
+                if (ImGui::BeginCombo("Active Layer", layers[currentLayer].name.c_str()))
+                {
+                    for (int i = 0; i < layers.size(); i++)
+                    {
+                        bool selected = (i == currentLayer);
+                        if (ImGui::Selectable(layers[i].name.c_str(), selected))
+                            currentLayer = i;
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            // Snap/grid options
+            static bool snapToGrid = true;
+            ImGui::Checkbox("Snap to Grid", &snapToGrid);
+
+            static float gridSize = 50.f;
+            ImGui::DragFloat("Grid Size (nm)", &gridSize, 0.01f, 0.01f, 1000.0f);
+
+            // Undo/redo
+            if (ImGui::Button("Undo (Ctrl+Z)")) Undo();
+            ImGui::SameLine();
+            if (ImGui::Button("Redo (Ctrl+Y)")) Redo();
+
+            ImGui::End();
+
+            // ===== Layer Manager =====
+            // ImGui::Begin("LayerManager");
+            // for (int i = 0; i < layers.size(); i++)
+            // {
+            //     ImGui::PushID(i);
+            //     ImGui::Checkbox("##vis", &layers[i].visible);
+            //     ImGui::SameLine();
+            //     ImGui::ColorEdit3("##col", (float*)&layers[i].color, ImGuiColorEditFlags_NoInputs);
+            //     ImGui::SameLine();
+            //     ImGui::InputText("##name", &layers[i].name);
+            //     const char* patternNames[] = { "Solid", "Diag 45°", "Diag 135°", "Cross", "Dots" };
+            //     int pattern = static_cast<int>(layers[i].pattern);
+            //     if (ImGui::Combo("##pattern", &pattern, patternNames, IM_ARRAYSIZE(patternNames)))
+            //         layers[i].pattern = static_cast<FillPattern>(pattern);
+            //     ImGui::PopID();
+            // }
+            // if (ImGui::Button("AddLayer"))
+            // {
+            //     layers.push_back({"New Layer", ImVec4(200, 200, 200, 255), true});
+            // }
+            // ImGui::End();
+
+            // ===== Layout Editor =====
+            RenderCanvas(gridSize, snapToGrid);
+        }
+
+    private:
+        void RenderCanvas(float gridSize, bool snapToGrid)
+        {
+            ImGui::Begin("Layout Editor");
+
+            ImVec2 canvasP0 = ImGui::GetCursorScreenPos();
+            ImVec2 canvasSize = ImGui::GetContentRegionAvail();
+            if (canvasSize.x < 50) canvasSize.x = 50;
+            if (canvasSize.y < 50) canvasSize.y = 50;
+            ImVec2 canvasP1 = ImVec2(canvasP0.x + canvasSize.x, canvasP0.y + canvasSize.y);
+
+            ImDrawList* drawList = ImGui::GetWindowDrawList();
+            drawList->AddRectFilled(canvasP0, canvasP1, IM_COL32(30, 30, 30, 255));
+            drawList->AddRect(canvasP0, canvasP1, IM_COL32(255, 255, 255, 255));
+
+            ImGuiIO& io = ImGui::GetIO();
+            bool hovered = ImGui::IsWindowHovered();
+
+            // Pan/Zoom
+            if (hovered && ImGui::IsMouseDown(ImGuiMouseButton_Middle))
+                panOffset += io.MouseDelta;
+            if (hovered && io.MouseWheel != 0.0f)
+            {
+                float zoomDelta = 1.0f + io.MouseWheel * 0.1f;
+                zoom = std::clamp(zoom * zoomDelta, 0.1f, 10.0f);
+            }
+
+            // Grid
+            float gridStep = gridSize * zoom;
+            int majorLineEvery = 5;
+            for (float x = fmodf(panOffset.x, gridStep); x < canvasSize.x; x += gridStep)
+            {
+                bool major = ((int)((x - panOffset.x) / gridStep) % majorLineEvery == 0);
+                ImU32 col = major ? IM_COL32(90, 90, 90, 255) : IM_COL32(60, 60, 60, 255);
+                drawList->AddLine(ImVec2(canvasP0.x + x, canvasP0.y), ImVec2(canvasP0.x + x, canvasP1.y), col);
+            }
+            for (float y = fmodf(panOffset.y, gridStep); y < canvasSize.y; y += gridStep)
+            {
+                bool major = ((int)((y - panOffset.y) / gridStep) % majorLineEvery == 0);
+                ImU32 col = major ? IM_COL32(90, 90, 90, 255) : IM_COL32(60, 60, 60, 255);
+                drawList->AddLine(ImVec2(canvasP0.x, canvasP0.y + y), ImVec2(canvasP1.x, canvasP0.y + y), col);
+            }
+
+            // Transform helper
+            auto ToScreen = [&](ImVec2 p) {
+                return ImVec2(canvasP0.x + panOffset.x + p.x * zoom,
+                              canvasP0.y + panOffset.y + p.y * zoom);
+            };
+
+            // Mouse world coords
+            ImVec2 localMouse = ImVec2((io.MousePos.x - canvasP0.x - panOffset.x) / zoom,
+                                       (io.MousePos.y - canvasP0.y - panOffset.y) / zoom);
+
+            // === Hover + selection detection ===
+            int hoveredShapeIdx = -1, hoveredVertexIdx = -1;
+            float hoverThreshold = 5.0f / zoom;
+
+            for (int i = 0; i < shapes.size(); i++)
+            {
+                auto& s = shapes[i];
+                s.hovered = false;
+                s.hoveredVertex = -1;
+
+                if (!layers[s.layerIndex].visible) continue;
+
+                // Vertex hover
+                for (int v = 0; v < s.vertices.size(); v++)
+                {
+                    if (DistancePointToSegment(localMouse, s.vertices[v], s.vertices[v]) <= hoverThreshold)
+                    {
+                        hoveredShapeIdx = i;
+                        hoveredVertexIdx = v;
+                        break;
+                    }
+                }
+                // Edge hover
+                if (hoveredShapeIdx == -1 && IsPointNearPolygon(localMouse, s, hoverThreshold))
+                    hoveredShapeIdx = i;
+
+                if (hoveredShapeIdx == i)
+                {
+                    s.hovered = true;
+                    s.hoveredVertex = hoveredVertexIdx;
+                }
+            }
+
+            // === Selection logic ===
+            if (currentTool == ToolMode::Select && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                if (hoveredShapeIdx >= 0)
+                {
+                    for (auto& s : shapes) s.selected = false;
+                    shapes[hoveredShapeIdx].selected = true;
+                }
+                else
+                {
+                    for (auto& s : shapes) s.selected = false;
+                }
+            }
+
+            // === Vertex dragging ===
+            static bool draggingVertex = false;
+            static int dragShapeIdx = -1, dragVertexIdx = -1;
+
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && hoveredVertexIdx >= 0 && currentTool == ToolMode::Select)
+            {
+                draggingVertex = true;
+                dragShapeIdx = hoveredShapeIdx;
+                dragVertexIdx = hoveredVertexIdx;
+            }
+            if (draggingVertex && ImGui::IsMouseDown(ImGuiMouseButton_Left))
+            {
+                ImVec2 pos = localMouse;
+                if (snapToGrid) pos = SnapToGrid(pos, gridSize);
+                shapes[dragShapeIdx].vertices[dragVertexIdx] = pos;
+            }
+            if (draggingVertex && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+            {
+                draggingVertex = false;
+                dragShapeIdx = dragVertexIdx = -1;
+                PushHistory();
+            }
+
+            // === Draw shapes ===
+            for (const auto& shape : shapes)
+            {
+                if (!layers[shape.layerIndex].visible) continue;
+
+                std::vector<ImVec2> transformed;
+                transformed.reserve(shape.vertices.size());
+                for (auto& p : shape.vertices)
+                    transformed.push_back(ToScreen(p));
+
+                ImU32 color = shape.selected ? IM_COL32(255, 255, 0, 255) : ImGui::ColorConvertFloat4ToU32(layers[shape.layerIndex].color);
+
+                for (size_t j = 0; j < transformed.size(); j++)
+                {
+                    ImVec2 a = transformed[j];
+                    ImVec2 b = transformed[(j + 1) % transformed.size()];
+                    drawList->AddLine(a, b, color, shape.selected ? 3.0f : 2.0f);
+                }
+
+                // Hovered vertex highlight
+                if (shape.hoveredVertex >= 0)
+                {
+                    ImVec2 hv = ToScreen(shape.vertices[shape.hoveredVertex]);
+                    drawList->AddCircleFilled(hv, 4.0f, IM_COL32(255, 255, 0, 255));
+                }
+
+
+                ImU32 patternColor = ImGui::ColorConvertFloat4ToU32(layers[shape.layerIndex].color);
+                DrawPatternForPolygon(drawList,
+                      shape.vertices,
+                      layers[shape.layerIndex].pattern,
+                      patternColor,
+                      8.0f, // pattern spacing
+                      ToScreen);
+
+
+            }
+
+            // === Live preview for current tool ===
+            if (drawingInProgress && hovered)
+            {
+                ImVec2 previewPos = snapToGrid ? SnapToGrid(localMouse, gridSize) : localMouse;
+                ImU32 previewColor = IM_COL32(255, 255, 0, 180);
+
+                switch (currentTool)
+                {
+                    case ToolMode::DrawPolygon:
+                        if (!shapes.empty() && shapes.back().type == ShapeType::Polygon)
+                        {
+                            const auto& verts = shapes.back().vertices;
+                            for (size_t j = 0; j < verts.size(); j++)
+                            {
+                                ImVec2 a = ToScreen(verts[j]);
+                                ImVec2 b = (j + 1 < verts.size()) ? ToScreen(verts[j + 1]) : ToScreen(previewPos);
+                                drawList->AddLine(a, b, previewColor, 2.0f);
+                            }
+                        }
+                        break;
+
+                    case ToolMode::DrawRectangle:
+                    {
+                        ImVec2 p0 = ToScreen(startPoint);
+                        ImVec2 p1 = ToScreen(ImVec2(previewPos.x, startPoint.y));
+                        ImVec2 p2 = ToScreen(previewPos);
+                        ImVec2 p3 = ToScreen(ImVec2(startPoint.x, previewPos.y));
+                        drawList->AddLine(p0, p1, previewColor, 2.0f);
+                        drawList->AddLine(p1, p2, previewColor, 2.0f);
+                        drawList->AddLine(p2, p3, previewColor, 2.0f);
+                        drawList->AddLine(p3, p0, previewColor, 2.0f);
+                        break;
+                    }
+
+                    case ToolMode::DrawLine:
+                        drawList->AddLine(ToScreen(startPoint), ToScreen(previewPos), previewColor, 2.0f);
+                        break;
+
+                    case ToolMode::DrawCircle:{
+                        float radius = sqrtf(powf(previewPos.x - startPoint.x, 2) + powf(previewPos.y - startPoint.y, 2));
+                        Shape circle = MakeCircle(startPoint, radius, currentLayer);
+
+                        for (size_t j = 0; j < circle.vertices.size(); j++)
+                        {
+                            ImVec2 a = ToScreen(circle.vertices[j]);
+                            ImVec2 b = ToScreen(circle.vertices[(j + 1) % circle.vertices.size()]); // wrap around
+                            drawList->AddLine(a, b, previewColor, 2.0f);
+                        }
+                        break;
+                    }
+
+                    case ToolMode::DrawEllipse:
+                    {
+                        float rx = fabs(previewPos.x - startPoint.x);
+                        float ry = fabs(previewPos.y - startPoint.y);
+                        Shape ellipse = MakeEllipse(startPoint, rx, ry, currentLayer);
+
+                        for (size_t j = 0; j < ellipse.vertices.size(); j++)
+                        {
+                            ImVec2 a = ToScreen(ellipse.vertices[j]);
+                            ImVec2 b = ToScreen(ellipse.vertices[(j + 1) % ellipse.vertices.size()]); // wrap around
+                            drawList->AddLine(a, b, previewColor, 2.0f);
+                        }
+                        break;
+                    }
+
+                    default:
+                        break;
+                }
+            }
+
+            // === Handle clicks for drawing ===
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && currentTool != ToolMode::Select)
+            {
+                ImVec2 local = snapToGrid ? SnapToGrid(localMouse, gridSize) : localMouse;
+
+                switch (currentTool)
+                {
+                    case ToolMode::DrawPolygon:
+                        if (!drawingInProgress)
+                        {
+                            shapes.push_back({ {}, ShapeType::Polygon, currentLayer });
+                            drawingInProgress = true;
+                        }
+                        shapes.back().vertices.push_back(local);
+                        break;
+
+                    case ToolMode::DrawRectangle:
+                        if (!drawingInProgress)
+                        {
+                            startPoint = local;
+                            drawingInProgress = true;
+                        }
+                        else
+                        {
+                            Shape rect = {
+                                { startPoint, ImVec2(local.x, startPoint.y), local, ImVec2(startPoint.x, local.y) },
+                                ShapeType::Rectangle,
+                                currentLayer
+                            };
+                            shapes.push_back(rect);
+                            drawingInProgress = false;
+                            PushHistory();
+                        }
+                        break;
+
+                    case ToolMode::DrawLine:
+                        if (!drawingInProgress)
+                        {
+                            startPoint = local;
+                            drawingInProgress = true;
+                        }
+                        else
+                        {
+                            Shape line = { { startPoint, local }, ShapeType::Line, currentLayer };
+                            shapes.push_back(line);
+                            drawingInProgress = false;
+                            PushHistory();
+                        }
+                        break;
+
+                    case ToolMode::DrawCircle:
+                        if(!drawingInProgress){
+                            startPoint = local;
+                            drawingInProgress = true;
+                        } else {
+                            float radius = sqrtf(powf(local.x - startPoint.x, 2) + powf(local.y - startPoint.y, 2));
+                            Shape circle = MakeCircle(startPoint, radius, currentLayer);
+                            shapes.push_back(circle);
+                            drawingInProgress = false;
+                            PushHistory();
+                        }
+                        break;
+
+                    case ToolMode::DrawEllipse:
+                        if (!drawingInProgress)
+                        {
+                            startPoint = local; // first click = center
+                            drawingInProgress = true;
+                        }
+                        else
+                        {
+                            float rx = fabs(local.x - startPoint.x);
+                            float ry = fabs(local.y - startPoint.y);
+                            Shape ellipse = MakeEllipse(startPoint, rx, ry, currentLayer);
+                            shapes.push_back(ellipse);
+                            drawingInProgress = false;
+                            PushHistory();
+                        }
+                        break;
+                    case ToolMode::Erase:
+                        for (size_t i = 0; i < shapes.size(); i++)
+                        {
+                            if (IsPointNearPolygon(local, shapes[i], 0.5f))
+                            {
+                                shapes.erase(shapes.begin() + i);
+                                PushHistory();
+                                break;
+                            }
+                        }
+                        drawingInProgress = false;
+                        break;
+
+                    default:
+                        break;
+                }
+
+                if (currentTool == ToolMode::DrawPolygon && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+                {
+                    drawingInProgress = false;
+                    PushHistory();
+                }
+            }
+
+            // Keyboard shortcuts
+            if (ImGui::IsKeyDown(ImGuiKey_ModCtrl) && ImGui::IsKeyPressed(ImGuiKey_Z))
+                Undo();
+            if (ImGui::IsKeyDown(ImGuiKey_ModCtrl) && ImGui::IsKeyPressed(ImGuiKey_Y))
+                Redo();
+            if(ImGui::IsKeyDown(ImGuiKey_Escape) && drawingInProgress){
+                drawingInProgress = false;
+                if(currentTool == ToolMode::DrawPolygon){
+                    Undo();
+                }
+            }
+
+            ImGui::End();
+        }
+    };
+}
